@@ -1,0 +1,7 @@
+python-dotenv
+streamlit
+requests
+python-docx
+PyPDF2
+Pillow
+openai

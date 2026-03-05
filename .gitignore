@@ -1,0 +1,10 @@
+# Python cache
+__pycache__/
+*.pyc
+
+# Local secrets
+.env
+.streamlit/secrets.toml
+
+# IDE
+.vscode/
