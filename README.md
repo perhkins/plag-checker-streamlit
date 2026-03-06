@@ -74,7 +74,7 @@ streamlit run Plagiarism_Checker.py
 Use this start command:
 
 ```bash
-streamlit run Plagiarism_Checker.py --server.address=0.0.0.0 --server.port=$PORT
+streamlit run Plagiarism_Checker.py --server.address=0.0.0.0
 ```
 
 A `Procfile` is included for this command.

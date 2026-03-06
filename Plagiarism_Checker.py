@@ -2,6 +2,7 @@ import os
 import re
 import tempfile
 from collections import Counter, defaultdict
+from html import escape
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -47,6 +48,7 @@ AI_PROVIDER_AVAILABLE = bool(
 SUPPORTED_FILE_TYPES = {".txt", ".docx", ".pdf"}
 REFERENCE_FETCH_LIMIT = 24
 DETAILS_COLLAPSED_PREVIEW = 170
+PARAGRAPH_RE = re.compile(r"[^\n]+(?:\n(?!\s*\n)[^\n]+)*", flags=re.MULTILINE)
 
 EDUREPLICA_LONG_DOC_THRESHOLD = 5500
 EDUREPLICA_CHUNK_WORDS = 260
@@ -80,6 +82,8 @@ def init_session_state() -> None:
         "analysis_result": None,
         "analysis_note": "",
         "full_text": "",
+        "analysis_text": "",
+        "analysis_was_sampled": False,
         "suggestion_cache": {},
         "report_tone": "Professional",
         "rewrite_tone": "Professional",
@@ -112,6 +116,170 @@ def show_klarity_status() -> None:
         st.error(message)
     else:
         st.info(message)
+
+
+def render_donut_card(title: str, percent_value: float, accent_color: str) -> None:
+    clamped_percent = max(0.0, min(100.0, float(percent_value)))
+    st.markdown(
+        (
+            "<div class='pc-donut-card'>"
+            f"<div class='pc-donut-ring' style='--pct:{clamped_percent:.1f}; --accent:{accent_color};'>"
+            f"<span>{clamped_percent:.1f}%</span>"
+            "</div>"
+            f"<div class='pc-donut-title'>{escape(title)}</div>"
+            "</div>"
+        ),
+        unsafe_allow_html=True,
+    )
+
+
+def _merge_spans(spans: Sequence[Tuple[int, int]]) -> List[Tuple[int, int]]:
+    ordered = sorted((int(start), int(end)) for start, end in spans if end > start)
+    if not ordered:
+        return []
+
+    merged: List[Tuple[int, int]] = [ordered[0]]
+    for current_start, current_end in ordered[1:]:
+        previous_start, previous_end = merged[-1]
+        if current_start <= previous_end:
+            merged[-1] = (previous_start, max(previous_end, current_end))
+        else:
+            merged.append((current_start, current_end))
+
+    return merged
+
+
+def highlight_text_with_spans(text: str, spans: Sequence[Tuple[int, int]]) -> str:
+    if not text:
+        return ""
+
+    merged = _merge_spans(spans)
+    if not merged:
+        return escape(text).replace("\n", "<br>")
+
+    parts: List[str] = []
+    cursor = 0
+    text_length = len(text)
+
+    for start, end in merged:
+        safe_start = max(0, min(text_length, start))
+        safe_end = max(safe_start, min(text_length, end))
+
+        if safe_start > cursor:
+            parts.append(escape(text[cursor:safe_start]))
+
+        parts.append(f"<mark>{escape(text[safe_start:safe_end])}</mark>")
+        cursor = safe_end
+
+    if cursor < text_length:
+        parts.append(escape(text[cursor:]))
+
+    return "".join(parts).replace("\n", "<br>")
+
+
+def build_paragraph_segments(text: str) -> List[Dict[str, object]]:
+    segments: List[Dict[str, object]] = []
+    for index, match in enumerate(PARAGRAPH_RE.finditer(text or ""), start=1):
+        raw_paragraph = match.group(0)
+        if not raw_paragraph.strip():
+            continue
+
+        compact_text = re.sub(r"\s+", " ", raw_paragraph).strip()
+        segments.append(
+            {
+                "paragraph_number": index,
+                "start": match.start(),
+                "end": match.end(),
+                "raw": raw_paragraph,
+                "compact": compact_text,
+            }
+        )
+
+    return segments
+
+
+def aggregate_matches_by_paragraph(
+    matches: Dict[str, Dict[str, object]],
+    source_text: str,
+) -> List[Dict[str, object]]:
+    paragraphs = build_paragraph_segments(source_text)
+    if not paragraphs:
+        return []
+
+    grouped: Dict[int, Dict[str, object]] = {}
+    for match in matches.values():
+        text_start = int(match.get("text_start", -1) or -1)
+        text_end = int(match.get("text_end", -1) or -1)
+        if text_start < 0 or text_end <= text_start:
+            continue
+
+        score = float(match.get("score", 0.0) or 0.0)
+        match_type = str(match.get("match_type", "Potential Match") or "Potential Match")
+
+        source_value = match.get("source", ("Unknown Source", ""))
+        if isinstance(source_value, (tuple, list)) and len(source_value) >= 2:
+            source_title = source_value[0]
+            source_url = source_value[1]
+        elif isinstance(source_value, str):
+            source_title = source_value
+            source_url = ""
+        else:
+            source_title = "Unknown Source"
+            source_url = ""
+        source_tuple = (str(source_title or "Unknown Source"), str(source_url or ""))
+
+        for paragraph in paragraphs:
+            para_start = int(paragraph["start"])
+            para_end = int(paragraph["end"])
+
+            if text_end <= para_start:
+                break
+            if text_start >= para_end:
+                continue
+
+            overlap_start = max(text_start, para_start)
+            overlap_end = min(text_end, para_end)
+            if overlap_end <= overlap_start:
+                continue
+
+            paragraph_number = int(paragraph["paragraph_number"])
+            if paragraph_number not in grouped:
+                grouped[paragraph_number] = {
+                    "paragraph_number": paragraph_number,
+                    "raw": paragraph["raw"],
+                    "compact": paragraph["compact"],
+                    "spans": [],
+                    "max_score": 0.0,
+                    "match_types": Counter(),
+                    "sources": set(),
+                }
+
+            group = grouped[paragraph_number]
+            group["spans"].append((overlap_start - para_start, overlap_end - para_start))
+            group["max_score"] = max(float(group["max_score"]), score)
+            group["match_types"][match_type] += 1
+            group["sources"].add(source_tuple)
+
+    aggregated: List[Dict[str, object]] = []
+    for paragraph_number, group in grouped.items():
+        top_match_type = "Potential Match"
+        if group["match_types"]:
+            top_match_type = group["match_types"].most_common(1)[0][0]
+
+        aggregated.append(
+            {
+                "paragraph_number": paragraph_number,
+                "raw": str(group["raw"]),
+                "compact": str(group["compact"]),
+                "spans": _merge_spans(group["spans"]),
+                "score": float(group["max_score"]),
+                "top_match_type": top_match_type,
+                "sources": sorted(list(group["sources"]), key=lambda item: item[0].lower()),
+            }
+        )
+
+    aggregated.sort(key=lambda item: (-item["score"], item["paragraph_number"]))
+    return aggregated
 
 
 def clear_reference_cache_state() -> None:
@@ -756,19 +924,55 @@ def get_plagiarism_assessment(plag_percent: float) -> Tuple[str, str]:
 
 
 def render_home() -> None:
-    st.markdown("### Welcome to PaperCritic")
     st.markdown(
-        "Use the three workspaces below to check plagiarism, rewrite flagged passages, "
-        "and compare local files."
+        """
+        <div class='pc-home-hero'>
+            <div class='pc-home-hero-title'>Welcome to PaperCritic</div>
+            <div class='pc-home-hero-subtitle'>
+                A complete plagiarism review workspace for source-aware checking,
+                guided rewriting, and local file-to-file similarity analysis.
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
     )
-    st.markdown(
-        "- **KlarityCheck**: source-aware checks using topic/DOI/URL or paragraph web search"
+
+    first_col, second_col, third_col = st.columns(3)
+    first_col.markdown(
+        """
+        <div class='pc-service-card pc-service-klarity'>
+            <h4>KlarityCheck</h4>
+            <p>Analyze input text against fetched references and review highlighted overlap by paragraph.</p>
+        </div>
+        """,
+        unsafe_allow_html=True,
     )
-    st.markdown(
-        "- **AuthentiText**: rewrite text in your selected tone with API fallback"
+    second_col.markdown(
+        """
+        <div class='pc-service-card pc-service-authenti'>
+            <h4>AuthentiText</h4>
+            <p>Rewrite flagged content in your preferred tone while preserving factual meaning.</p>
+        </div>
+        """,
+        unsafe_allow_html=True,
     )
+    third_col.markdown(
+        """
+        <div class='pc-service-card pc-service-edu'>
+            <h4>EduReplica</h4>
+            <p>Compare two local files directly with long-document chunk optimization for speed.</p>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
     st.markdown(
-        "- **EduReplica**: local file-vs-file similarity with long-document optimization"
+        """
+        <div class='pc-home-note'>
+            Use the top navigation tabs to open each workspace.
+        </div>
+        """,
+        unsafe_allow_html=True,
     )
 
 
@@ -803,11 +1007,10 @@ def render_analysis_report() -> None:
 
     st.markdown("### Analysis Overview")
     metric_col1, metric_col2 = st.columns(2)
-    metric_col1.metric("Plagiarized", f"{plag_percent:.1f}%")
-    metric_col2.metric("Original", f"{original_percent:.1f}%")
-
-    st.progress(plag_percent / 100.0, text=f"Plagiarized: {plag_percent:.1f}%")
-    st.progress(original_percent / 100.0, text=f"Original: {original_percent:.1f}%")
+    with metric_col1:
+        render_donut_card("Plagiarized Content", plag_percent, "#ef4444")
+    with metric_col2:
+        render_donut_card("Original Content", original_percent, "#16a34a")
 
     assessment, level = get_plagiarism_assessment(plag_percent)
     if level == "success":
@@ -821,6 +1024,11 @@ def render_analysis_report() -> None:
     if note:
         st.caption(note)
 
+    if st.session_state.analysis_was_sampled:
+        st.info(
+            "Long document mode was used. Highlights are based on sampled sections for faster analysis."
+        )
+
     matches = result.get("plagiarized_contents", {})
     st.markdown("### Plagiarized Content Review")
 
@@ -831,42 +1039,60 @@ def render_analysis_report() -> None:
         )
         return
 
-    for index, key in enumerate(matches, start=1):
-        item = matches[key]
-        paragraph = item.get("plagiarized_paragraph", "")
-        match_type = item.get("match_type", "Potential Match")
-        source_title, source_url = item.get("source", ("Unknown Source", ""))
-        score = float(item.get("score", 0.0))
+    analysis_text = st.session_state.analysis_text or st.session_state.full_text
+    paragraph_groups = aggregate_matches_by_paragraph(matches, analysis_text)
+    if not paragraph_groups:
+        st.warning("Unable to build paragraph-level highlights for this result.")
+        return
 
-        snippet = paragraph
-        if len(snippet) > DETAILS_COLLAPSED_PREVIEW:
-            snippet = snippet[: DETAILS_COLLAPSED_PREVIEW - 3].rstrip() + "..."
+    rewrite_passages: List[str] = []
+    for index, paragraph_group in enumerate(paragraph_groups, start=1):
+        compact = paragraph_group["compact"]
+        preview = compact
+        if len(preview) > DETAILS_COLLAPSED_PREVIEW:
+            preview = preview[: DETAILS_COLLAPSED_PREVIEW - 3].rstrip() + "..."
 
-        with st.expander(f"{index}. {snippet}", expanded=index <= 2):
-            st.markdown(f"**{match_type}** | Score: **{score:.1f}%**")
-            if source_url:
-                st.markdown(f"Source: [{source_title}]({source_url})")
-            else:
-                st.markdown(f"Source: {source_title}")
+        header = (
+            f"{index}. Paragraph {paragraph_group['paragraph_number']} | "
+            f"{paragraph_group['top_match_type']} | Score {paragraph_group['score']:.1f}%"
+        )
 
-            st.write(f"Passage: {paragraph}")
-            suggestion = get_suggestion_for_match(paragraph, match_type, index)
-            st.success(f"Suggestion: {suggestion}")
+        with st.expander(header, expanded=index <= 2):
+            st.caption(preview)
+            highlighted_html = highlight_text_with_spans(
+                paragraph_group["raw"],
+                paragraph_group["spans"],
+            )
+            st.markdown(
+                f"<div class='pc-review-paragraph'>{highlighted_html}</div>",
+                unsafe_allow_html=True,
+            )
+
+            if paragraph_group["sources"]:
+                st.markdown("**Matched Sources**")
+                for source_title, source_url in paragraph_group["sources"][:6]:
+                    if source_url:
+                        st.markdown(f"- [{source_title}]({source_url})")
+                    else:
+                        st.markdown(f"- {source_title}")
+
+            suggestion = get_suggestion_for_match(
+                paragraph_group["compact"],
+                paragraph_group["top_match_type"],
+                index,
+            )
+            st.info(f"Suggestion: {suggestion}")
+
+            if compact:
+                rewrite_passages.append(compact)
 
     st.markdown("### Send To AuthentiText")
     tone_options = ["Professional", "Creative", "Formal", "Casual", "Innovative"]
     st.selectbox("Writing Tone", options=tone_options, key="report_tone")
 
     if st.button("Move Flagged Text To AuthentiText", use_container_width=True):
-        selected_passages = []
-        for key in matches:
-            content = matches.get(key, {})
-            passage = content.get("plagiarized_paragraph", "").strip()
-            if passage:
-                selected_passages.append(passage)
-
-        if selected_passages:
-            st.session_state.rewrite_input_text = "\n\n".join(selected_passages)
+        if rewrite_passages:
+            st.session_state.rewrite_input_text = "\n\n".join(rewrite_passages)
         else:
             st.session_state.rewrite_input_text = st.session_state.full_text
 
@@ -883,25 +1109,9 @@ def render_klaritycheck() -> None:
 
     st.text_input("Reference Query (Topic / DOI / URL, optional)", key="klarity_query")
 
-    uploaded_file = st.file_uploader(
-        "Upload source text (.txt, .docx, .pdf)",
-        type=["txt", "docx", "pdf"],
-        key="klarity_upload",
-    )
-    maybe_load_uploaded_text(uploaded_file, "klarity_input_text", "klarity_upload_signature")
+    ref_btn_fetch, ref_btn_preview, ref_btn_clear = st.columns(3)
 
-    st.text_area(
-        "Text To Check",
-        key="klarity_input_text",
-        height=260,
-        placeholder="Paste text here, or upload a file above.",
-    )
-
-    st.caption(f"Loaded references: {len(st.session_state.api_references)}")
-
-    btn_fetch, btn_preview, btn_clear, btn_check = st.columns(4)
-
-    if btn_fetch.button("Fetch References", use_container_width=True):
+    if ref_btn_fetch.button("Fetch References", use_container_width=True, key="klarity_fetch_refs"):
         source_text = st.session_state.klarity_input_text.strip()
         mode, query, mode_note = resolve_reference_mode(st.session_state.klarity_query, source_text)
 
@@ -928,10 +1138,10 @@ def render_klaritycheck() -> None:
                 clear_reference_cache_state()
                 set_klarity_status(status or "No references found.", "warning")
 
-    if btn_preview.button("Preview References", use_container_width=True):
+    if ref_btn_preview.button("Preview References", use_container_width=True, key="klarity_preview_refs"):
         st.session_state.show_reference_preview = True
 
-    if btn_clear.button("Clear Cache", use_container_width=True):
+    if ref_btn_clear.button("Clear Cache", use_container_width=True, key="klarity_clear_refs"):
         clear_reference_cache_state()
         st.session_state.show_reference_preview = False
         set_klarity_status(
@@ -939,7 +1149,23 @@ def render_klaritycheck() -> None:
             "warning",
         )
 
-    if btn_check.button("Check Plagiarism", type="primary", use_container_width=True):
+    st.caption(f"Loaded references: {len(st.session_state.api_references)}")
+
+    uploaded_file = st.file_uploader(
+        "Upload source text (.txt, .docx, .pdf)",
+        type=["txt", "docx", "pdf"],
+        key="klarity_upload",
+    )
+    maybe_load_uploaded_text(uploaded_file, "klarity_input_text", "klarity_upload_signature")
+
+    st.text_area(
+        "Text To Check",
+        key="klarity_input_text",
+        height=260,
+        placeholder="Paste text here, or upload a file above.",
+    )
+
+    if st.button("Check Plagiarism", type="primary", use_container_width=True, key="klarity_run_check"):
         full_text = st.session_state.klarity_input_text.strip()
         if not full_text:
             set_klarity_status("Kindly enter text to check for plagiarism.", "warning")
@@ -994,6 +1220,8 @@ def render_klaritycheck() -> None:
 
             st.session_state.analysis_result = result
             st.session_state.full_text = full_text
+            st.session_state.analysis_text = selected_text
+            st.session_state.analysis_was_sampled = sampled_long_text
             st.session_state.suggestion_cache = {}
 
             if references:
@@ -1050,13 +1278,8 @@ def render_authentitext() -> None:
 
     if st.session_state.rewrite_output:
         st.markdown("#### Rewritten Text")
-        st.text_area(
-            "",
-            value=st.session_state.rewrite_output,
-            height=230,
-            disabled=True,
-            label_visibility="collapsed",
-        )
+        st.code(st.session_state.rewrite_output, language="text")
+        st.caption("Use the copy icon in the block to copy the rewritten text.")
 
 
 def render_edureplica() -> None:
@@ -1149,13 +1372,161 @@ def main() -> None:
         """
         <style>
         .stApp {
-            background: linear-gradient(180deg, #f8fafc 0%, #e2e8f0 100%);
+            background: radial-gradient(circle at 0% 0%, #ecfeff 0%, #f8fafc 45%, #e2e8f0 100%);
         }
+
         div[data-testid="stMetric"] {
             background: white;
             border: 1px solid #cbd5e1;
             border-radius: 12px;
             padding: 10px;
+        }
+
+        .pc-home-hero {
+            background: linear-gradient(130deg, #0f172a 0%, #1e293b 60%, #155e75 100%);
+            border-radius: 16px;
+            border: 1px solid #334155;
+            padding: 22px;
+            margin-bottom: 14px;
+        }
+
+        .pc-home-hero-title {
+            color: #f8fafc;
+            font-size: 1.7rem;
+            font-weight: 700;
+            line-height: 1.2;
+            margin-bottom: 8px;
+        }
+
+        .pc-home-hero-subtitle {
+            color: #cbd5e1;
+            font-size: 1rem;
+            max-width: 82ch;
+            line-height: 1.5;
+        }
+
+        .pc-service-card {
+            border-radius: 14px;
+            border: 1px solid #475569;
+            background: linear-gradient(150deg, #111827 0%, #1f2937 100%);
+            padding: 16px;
+            min-height: 152px;
+            margin: 6px 0;
+        }
+
+        .pc-service-card h4 {
+            color: #f8fafc;
+            font-size: 1.15rem;
+            margin: 0 0 8px 0;
+        }
+
+        .pc-service-card p {
+            color: #cbd5e1;
+            font-size: 0.95rem;
+            line-height: 1.5;
+            margin: 0;
+        }
+
+        .pc-service-klarity {
+            border-color: #38bdf8;
+        }
+
+        .pc-service-authenti {
+            border-color: #22c55e;
+        }
+
+        .pc-service-edu {
+            border-color: #ef4444;
+        }
+
+        .pc-home-note {
+            margin-top: 10px;
+            color: #334155;
+            font-size: 0.95rem;
+        }
+
+        .pc-donut-card {
+            background: #ffffff;
+            border: 1px solid #cbd5e1;
+            border-radius: 14px;
+            padding: 16px;
+            text-align: center;
+            min-height: 254px;
+        }
+
+        .pc-donut-ring {
+            --pct: 0;
+            --accent: #ef4444;
+            width: 168px;
+            height: 168px;
+            margin: 0 auto 12px auto;
+            border-radius: 50%;
+            background: conic-gradient(var(--accent) calc(var(--pct) * 1%), #e2e8f0 0%);
+            display: grid;
+            place-items: center;
+            position: relative;
+        }
+
+        .pc-donut-ring::before {
+            content: "";
+            width: 118px;
+            height: 118px;
+            border-radius: 50%;
+            background: #ffffff;
+            border: 1px solid #e2e8f0;
+        }
+
+        .pc-donut-ring span {
+            position: absolute;
+            color: #0f172a;
+            font-size: 1.25rem;
+            font-weight: 700;
+        }
+
+        .pc-donut-title {
+            color: #0f172a;
+            font-size: 1rem;
+            font-weight: 700;
+        }
+
+        .pc-review-paragraph {
+            border: 1px solid #cbd5e1;
+            border-left: 4px solid #0ea5a4;
+            border-radius: 10px;
+            background: #ffffff;
+            color: #0f172a;
+            padding: 12px;
+            line-height: 1.7;
+            margin-bottom: 10px;
+        }
+
+        .pc-review-paragraph mark {
+            background: #fde68a;
+            color: #111827;
+            border-radius: 4px;
+            padding: 1px 2px;
+            font-weight: 600;
+        }
+
+        div[data-testid="stCodeBlock"] pre {
+            white-space: pre-wrap;
+            word-break: break-word;
+        }
+
+        @media (max-width: 900px) {
+            .pc-service-card {
+                min-height: 130px;
+            }
+
+            .pc-donut-ring {
+                width: 140px;
+                height: 140px;
+            }
+
+            .pc-donut-ring::before {
+                width: 96px;
+                height: 96px;
+            }
         }
         </style>
         """,
